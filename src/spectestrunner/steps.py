@@ -286,7 +286,7 @@ def _run_action(stub: Any, context: Context,
     logging.info("action: %s for %s", step["action"], step["uid"])
 
     # An action without a deadline can wedge whoever runs the sequence, and
-    # the bridge runs the sequences of everybody one after the other.
+    # a sequence with an action runs alone on the bridge.
     try:
         response = stub.request_action(
             GRPCActionRequest(uid=step["uid"], action=step["action"]),
@@ -312,7 +312,7 @@ def _run_wait(step: dict[str, Any],
 
     # Sleep in slices, so that a stop does not have to wait the whole delay
     # out.  A wait holds up whoever runs the sequence for its duration, and
-    # the bridge serves everybody one request after the other.
+    # a sequence with a wait runs alone on the bridge.
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:

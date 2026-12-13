@@ -71,6 +71,14 @@ def _get_arguments(argv: list[str]) -> argparse.Namespace:
         parser.add_argument("--collect",
                             help="collect the response of this request",
                             default=None)
+        parser.add_argument("--discard-queue",
+                            help="discard the requests queued before this one",
+                            action="store_true")
+        parser.add_argument(
+            "--discard-running",
+            help="discard the queued and the running requests, a running "
+            "request stops at its next step boundary",
+            action="store_true")
         stepargs.add_arguments(parser)
 
     return get_arguments(argv,
@@ -96,8 +104,14 @@ def _warn_about_the_waits(args: argparse.Namespace,
             args.wait_timeout)
 
 
+def _is_discard(args: argparse.Namespace) -> bool:
+    return args.discard_queue or args.discard_running
+
+
 def _submit(client: gitclient.Client, args: argparse.Namespace) -> str:
     """ Push a request commit and return its identifier. """
+    if _is_discard(args):
+        return client.submit_discard(args.discard_running)
     request_steps, data = stepargs.build_steps(args)
     _warn_about_the_waits(args, request_steps)
     return client.submit_run_steps(args.target, args.timeout, request_steps,
@@ -131,6 +145,8 @@ def _round_trip(client: gitclient.Client, args: argparse.Namespace) -> int:
     payload = client.read_response(commit)
     for result in payload["results"]:
         steps.report_result(result)
+    if "discarded" in payload:
+        logging.info("discarded %s requests", payload["discarded"])
     client.cleanup(request_id)
     return _exit_status(args, payload)
 
@@ -141,7 +157,12 @@ def cligitrun(argv: list[str] = sys.argv) -> int:
 
     # A collection needs no steps of its own, since it reports the response
     # of a request which was submitted before.
-    reason = stepargs.usage_error(args, need_steps=args.collect is None)
+    reason = stepargs.usage_error(args,
+                                  need_steps=args.collect is None
+                                  and not _is_discard(args))
+    if reason is None and _is_discard(args) and (args.images or args.steps
+                                                 or args.collect):
+        reason = "a discard takes no steps and no --collect"
     if reason is not None:
         logging.error("%s", reason)
         return EXIT_USAGE
