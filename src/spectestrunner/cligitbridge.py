@@ -724,19 +724,20 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
         except gitwire.GitError as err:
             logging.error("%s", err)
 
-    def _collect(self, timeout: Optional[float]) -> None:
+    def _collect(self, timeout: Optional[float]) -> bool:
         """
         Wait up to the timeout for a worker to end, answer its request and
-        start what may start afterwards.
+        start what may start afterwards.  Return whether a worker ended.
         """
         try:
             job, error = self.done.get(timeout=timeout)
         except queue.Empty:
-            return
+            return False
         del self.running[job.request_id]
         with self.ring.track(job.request_id):
             self._finish(job, error)
         self._guard(self._dispatch)
+        return True
 
     def _fetch(self) -> tuple[dict[str, list[str]], dict[str, str]]:
         """ Rebuild the queue from the remote and return its references. """
@@ -853,6 +854,11 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
             return
         while not self.stop:
             self.answered = False
+
+            # The wait below is skipped after an answer and for a poll
+            # interval of zero, so collect the ended workers here as well.
+            while self._collect(0.0):
+                pass
             self._guard(self._poll)
             deadline = time.monotonic() + self.args.poll_interval
             while (not self.stop and not self.answered

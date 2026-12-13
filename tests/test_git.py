@@ -899,9 +899,10 @@ def test_run_polls_at_once_after_an_answer(bench, monkeypatch):
         self.answered = answered
         self.stop = not answers
 
-    def _collect(_self, _timeout):
-        if not events[-1].startswith("wait"):
+    def _collect(_self, timeout):
+        if timeout and not events[-1].startswith("wait"):
             events.append("wait")
+        return False
 
     monkeypatch.setattr(cligitbridge.Bridge, "_poll", _poll)
     monkeypatch.setattr(cligitbridge.Bridge, "_collect", _collect)
@@ -2122,3 +2123,65 @@ def test_dispatch_reads_each_request_once(bench, capsys, monkeypatch):
     assert len(_Stub.requests) == 3
     assert len(calls) == len(set(calls))
     assert len([call for call in calls if call[0] == "commit_message"]) == 3
+
+
+def _run_until(bridge, done):
+    """ Run the loop until done() is true, at most for ten seconds. """
+    expired = threading.Event()
+
+    def _expire():
+        expired.set()
+        bridge.stop = True
+
+    watchdog = threading.Timer(10.0, _expire)
+    watchdog.start()
+    try:
+        bridge.run()
+    finally:
+        watchdog.cancel()
+    assert not expired.is_set()
+    assert done()
+
+
+def test_zero_poll_interval_collects_the_workers(bench, capsys):
+    """
+    Without a poll interval, an ended run is answered, so that the next run
+    of its target starts.
+    """
+    first = _submit_to(bench, capsys, "t/a", "a.exe")
+    second = _submit_to(bench, capsys, "t/a", "b.exe")
+    bridge = cligitbridge.Bridge(
+        _arguments(bench, once=False, poll_interval=0.0))
+    run_image = _Stub.request_run_image
+
+    def _run(stub, request, timeout=None, metadata=()):
+        if _Stub.requests:
+            bridge.stop = True
+        return run_image(stub, request, timeout, metadata)
+
+    _Stub.request_run_image = _run
+    try:
+        _run_until(
+            bridge, lambda:
+            {gitproto.response_ref(first),
+             gitproto.response_ref(second)} <= set(bench.refs()))
+    finally:
+        _Stub.request_run_image = run_image
+
+
+def test_stream_of_answers_collects_the_workers(bench, capsys, monkeypatch):
+    """ A run ends with an answer while every poll answers something. """
+    request_id = _submit_to(bench, capsys, "t/a", "a.exe")
+    bridge = cligitbridge.Bridge(
+        _arguments(bench, once=False, poll_interval=3600.0))
+    ref = gitproto.response_ref(request_id)
+    poll = cligitbridge.Bridge._poll  # pylint: disable=protected-access
+
+    def _poll(self):
+        poll(self)
+        self.answered = True
+        if ref in bench.refs():
+            self.stop = True
+
+    monkeypatch.setattr(cligitbridge.Bridge, "_poll", _poll)
+    _run_until(bridge, lambda: ref in bench.refs())
