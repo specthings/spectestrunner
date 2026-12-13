@@ -193,6 +193,9 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
                                      Optional[Exception]]] = queue.Queue()
         self.answered = False
         self.discards: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+        self.discard_counts: dict[str, int] = {}
+        self.payloads: dict[str, dict[str, Any]] = {}
+        self.times: dict[str, int] = {}
         self.ring = logring.LogRing()
         logging.getLogger().addHandler(self.ring)
 
@@ -452,13 +455,8 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
         attempt.  Both yield None.
         """
         try:
-            message = self.repo.commit_message(request_id)
-            logging.debug("request %s message:\n%s", request_id, message)
-            payload = gitproto.decode_request(message)
+            payload = self._decode(request_id)
             kind = payload["kind"]
-            logging.debug("request %s is '%s' from '%s' for target '%s'",
-                          request_id, kind, payload.get("submitter"),
-                          payload.get("target"))
             if kind == gitproto.KIND_RUN_STEPS:
                 gitproto.check_run_steps_request(payload)
             elif kind == gitproto.KIND_DESCRIBE_TARGET:
@@ -477,6 +475,22 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
             return None
         return payload
 
+    def _decode(self, request_id: str) -> dict[str, Any]:
+        """
+        Return the decoded payload of the request.  A commit never changes,
+        so the payload stays valid as long as the request is pending.
+        """
+        payload = self.payloads.get(request_id)
+        if payload is None:
+            message = self.repo.commit_message(request_id)
+            logging.debug("request %s message:\n%s", request_id, message)
+            payload = gitproto.decode_request(message)
+            logging.debug("request %s is '%s' from '%s' for target '%s'",
+                          request_id, payload["kind"],
+                          payload.get("submitter"), payload.get("target"))
+            self.payloads[request_id] = payload
+        return payload
+
     def _rank(self, request_id: str) -> int:
         """
         Return the rank of the request in the queue.  A discard request goes
@@ -485,8 +499,7 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
         order of its age.
         """
         try:
-            payload = gitproto.decode_request(
-                self.repo.commit_message(request_id))
+            payload = self._decode(request_id)
         except (gitproto.ProtocolError, gitwire.GitError):
             return 2
         kind = payload["kind"]
@@ -496,11 +509,16 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
 
     def _time(self, commit: str) -> Optional[int]:
         """ Return the time of the commit, or None if it is unreadable. """
-        try:
-            return self.repo.commit_time(commit)
-        except gitwire.GitError as err:
-            logging.warning("could not read the time of %s: %s", commit, err)
-            return None
+        when = self.times.get(commit)
+        if when is None:
+            try:
+                when = self.repo.commit_time(commit)
+            except gitwire.GitError as err:
+                logging.warning("could not read the time of %s: %s", commit,
+                                err)
+                return None
+            self.times[commit] = when
+        return when
 
     def _age(self, commit: str) -> float:
         """ Return the age of the commit in seconds, or zero if unreadable. """
@@ -550,7 +568,10 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
         files: dict[str, bytes] = {}
         try:
             if kind == gitproto.KIND_DISCARD:
-                details["discarded"] = self._discard_older(request_id, payload)
+                count = self.discard_counts.get(
+                    request_id, 0) + self._discard_older(request_id, payload)
+                self.discard_counts[request_id] = count
+                details["discarded"] = count
             elif kind == gitproto.KIND_READ_LOG:
                 details["logs"], files = self._read_log(payload)
             else:
@@ -578,13 +599,17 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
                 # collector.
                 with grpc.insecure_channel(
                         self.args.server_address) as channel:
-                    for result in steps.run_steps(GRPCServiceStub(channel),
-                                                  job.context,
-                                                  job.request_steps,
-                                                  _is_stopped):
-                        job.results.append(result)
-                        if job.discarded.is_set():
+                    sequence = steps.run_steps(GRPCServiceStub(channel),
+                                               job.context, job.request_steps,
+                                               _is_stopped)
+
+                    # A discard may arrive before any step starts.  The
+                    # sequence checks a stop only in a wait.
+                    while not job.discarded.is_set():
+                        result = next(sequence, None)
+                        if result is None:
                             break
+                        job.results.append(result)
             except Exception as err:  # pylint: disable=broad-exception-caught
                 error = err
         self.done.put((job, error))
@@ -716,6 +741,20 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
     def _fetch(self) -> tuple[dict[str, list[str]], dict[str, str]]:
         """ Rebuild the queue from the remote and return its references. """
         requests, responses = self._refs()
+        live = set(requests) | set(responses.values())
+        self.payloads = {
+            commit: payload
+            for commit, payload in self.payloads.items() if commit in live
+        }
+        self.times = {
+            commit: when
+            for commit, when in self.times.items() if commit in live
+        }
+        self.discard_counts = {
+            request_id: count
+            for request_id, count in self.discard_counts.items()
+            if request_id in requests and request_id not in responses
+        }
         pending = [
             request_id for request_id in self._push_discards(
                 _pending(requests, responses))

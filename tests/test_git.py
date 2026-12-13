@@ -2015,6 +2015,11 @@ def test_discard_survives_a_refused_response(bench, capsys):
     assert payload["status"] == gitproto.STATUS_REJECTED
     assert discard in payload["reason"]
 
+    # The count of the discard adds up over its attempts.
+    assert _payload(bench, discard)["discarded"] == 1
+    bridge.tick()
+    assert not bridge.discard_counts
+
 
 def test_discarded_run_keeps_its_results(bench, capsys, monkeypatch):
     """
@@ -2072,3 +2077,48 @@ def test_discard_during_the_last_step_rejects(bench, capsys, monkeypatch):
     assert payload["status"] == gitproto.STATUS_REJECTED
     assert [result["status"] for result in payload["results"]] == ["success"]
     assert _payload(bench, discard)["discarded"] == 1
+
+
+def test_discard_before_the_first_step(bench, capsys):
+    """ A job which a discard flagged before its first step runs nothing. """
+    request_id = _three_images(bench, capsys)
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    # pylint: disable=protected-access
+    bridge._fetch()
+    payload = bridge._decode(request_id)
+    job = cligitbridge._Job(request_id=request_id,
+                            target=payload["target"],
+                            exclusive=False,
+                            request_steps=payload["steps"],
+                            context=steps.Context(target=payload["target"],
+                                                  timeout=1.0,
+                                                  data={}),
+                            reason="discarded early")
+    job.discarded.set()
+    bridge._work(job)
+    bridge._finish(*bridge.done.get(timeout=1.0))
+    assert not _Stub.requests
+    payload = _payload(bench, request_id)
+    assert payload["status"] == gitproto.STATUS_REJECTED
+    assert [result["status"] for result in payload["results"]] == [
+        "unreached: discarded", steps.STATUS_SKIPPED, steps.STATUS_SKIPPED
+    ]
+
+
+def test_dispatch_reads_each_request_once(bench, capsys, monkeypatch):
+    """ The bridge reads the commit and its time once per request. """
+    for name in ("a", "b", "c"):
+        _submit_to(bench, capsys, "t/a", f"{name}.exe")
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    calls = []
+    for method in ("commit_message", "commit_time"):
+
+        def _count(commit, method=method, real=getattr(bridge.repo, method)):
+            calls.append((method, commit))
+            return real(commit)
+
+        monkeypatch.setattr(bridge.repo, method, _count)
+    bridge.tick()
+    assert len(_Stub.requests) == 3
+    assert len(calls) == len(set(calls))
+    assert len([call for call in calls if call[0] == "commit_message"]) == 3
