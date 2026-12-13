@@ -2185,3 +2185,36 @@ def test_stream_of_answers_collects_the_workers(bench, capsys, monkeypatch):
 
     monkeypatch.setattr(cligitbridge.Bridge, "_poll", _poll)
     _run_until(bridge, lambda: ref in bench.refs())
+
+
+def test_failed_withdrawal_check_keeps_the_order(bench, capsys, monkeypatch):
+    """
+    A request whose withdrawal check fails keeps its place, so that a younger
+    request of its target does not start first.
+    """
+    recorder = _Recorder(monkeypatch, hold=0.0)
+    _at(monkeypatch, -2)
+    first = _submit_to(bench, capsys, "t/a", "a.exe")
+    _at(monkeypatch, -1)
+    _submit_to(bench, capsys, "t/a", "b.exe")
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    # pylint: disable=protected-access
+    bridge._fetch()
+    remote_refs = bridge.repo.remote_refs
+    failures = []
+
+    def _fail_once(remote, *patterns):
+        if not failures and first in patterns[0]:
+            failures.append(patterns)
+            raise gitwire.GitError("the remote hung up")
+        return remote_refs(remote, *patterns)
+
+    monkeypatch.setattr(bridge.repo, "remote_refs", _fail_once)
+    bridge._guard(bridge._dispatch)
+    assert failures
+    assert bridge.queue[0] == first
+    assert not bridge.running
+
+    bridge._dispatch()
+    _drain(bridge)
+    assert recorder.index("end", "a.exe") < recorder.index("start", "b.exe")

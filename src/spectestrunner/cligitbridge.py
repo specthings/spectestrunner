@@ -670,12 +670,14 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
 
     def _take(self, request_id: str) -> bool:
         """
-        Remove the request from the queue and return whether it is still
-        submitted.  A submitter withdraws a request while it waits.
+        Return whether the request is still submitted and remove it from the
+        queue.  A submitter withdraws a request while it waits.  A Git error
+        leaves the request at its place in the queue.
         """
+        submitted = self.repo.remote_refs(
+            self.args.remote, gitproto.request_ref_pattern(request_id))
         self.queue.remove(request_id)
-        if self.repo.remote_refs(self.args.remote,
-                                 gitproto.request_ref_pattern(request_id)):
+        if submitted:
             return True
         logging.info("skip withdrawn %s", request_id)
         return False
