@@ -390,10 +390,11 @@ The bridge answers a discard request before every other request of a poll.  It
 rejects every queued request with a commit time up to the one of the discard
 request.  The reason names the discard request and its submitter.  It never
 discards another discard request.  A completed response carries the number of
-discarded requests as `discarded`.
+discarded requests as `discarded`.  If the bridge cannot push that response, a
+later poll runs the discard again and adds the requests which it finds.
 
-With `running: true`, the discard also stops the running requests.  A wait
-ends at once.  Another step runs to its end, since the test server does not
+With `running: true`, the discard also stops the running requests.  A request
+which has not started its first step runs nothing.  A wait ends at once.  Another step runs to its end, since the test server does not
 abandon a run which it serves.  The sequence then stops instead of starting the
 next step.  The rejected response carries the results of the steps which ran.
 The step which follows gets the status `unreached: discarded`, and the steps
