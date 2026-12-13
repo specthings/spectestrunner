@@ -1986,3 +1986,89 @@ def test_answer_of_a_worker_ends_the_wait(bench, capsys):
         _Stub.request_run_image = run_image
     assert [os.path.basename(request.path)
             for request in _Stub.requests] == ["a.exe", "b.exe"]
+
+
+def _allow_responses(bench):
+    os.remove(os.path.join(bench.remote, "hooks", "pre-receive"))
+
+
+def test_discard_survives_a_refused_response(bench, capsys):
+    """
+    A queued request whose discard cannot be answered never runs.  A later
+    poll pushes the rejected response.
+    """
+    request_id = _submit_to(bench, capsys, "t/a", "a.exe")
+    discard = gitclient.Client(bench.hand(), bench.remote,
+                               "operator").submit_discard()
+    bench.deny_responses()
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    bridge.tick()
+    bridge.tick()
+    assert request_id in bridge.discards
+    assert not _Stub.requests
+
+    _allow_responses(bench)
+    bridge.tick()
+    assert not bridge.discards
+    assert not _Stub.requests
+    payload = _payload(bench, request_id)
+    assert payload["status"] == gitproto.STATUS_REJECTED
+    assert discard in payload["reason"]
+
+
+def test_discarded_run_keeps_its_results(bench, capsys, monkeypatch):
+    """
+    A stopped run whose rejection cannot be pushed keeps its results and
+    does not run again.
+    """
+    entered, release = _gate(monkeypatch)
+    request_id = _three_images(bench, capsys)
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    bridge._poll()  # pylint: disable=protected-access
+    assert entered.wait(10.0)
+    gitclient.Client(bench.hand(), bench.remote,
+                     "operator").submit_discard(running=True)
+    bridge._poll()  # pylint: disable=protected-access
+    bench.deny_responses()
+    release.set()
+    _drain(bridge)
+    assert request_id in bridge.discards
+
+    _allow_responses(bench)
+    bridge.tick()
+    assert [
+        result["status"] for result in _payload(bench, request_id)["results"]
+    ] == ["success", "unreached: discarded", steps.STATUS_SKIPPED]
+    assert len(_Stub.requests) == 1
+
+
+def test_withdrawn_discard_is_forgotten(bench, capsys):
+    """ A discarded request which the submitter withdraws is forgotten. """
+    request_id = _submit_to(bench, capsys, "t/a", "a.exe")
+    gitclient.Client(bench.hand(), bench.remote, "operator").submit_discard()
+    bench.deny_responses()
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    bridge.tick()
+    assert request_id in bridge.discards
+    gitclient.Client(bench.hand(), bench.remote, "tester").cleanup(request_id)
+    bridge.tick()
+    assert not bridge.discards
+
+
+def test_discard_during_the_last_step_rejects(bench, capsys, monkeypatch):
+    """ A run which a discard flagged is rejected even if it ran to its end. """
+    entered, release = _gate(monkeypatch)
+    request_id = _submit_to(bench, capsys, "t/a", "a.exe")
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    bridge._poll()  # pylint: disable=protected-access
+    assert entered.wait(10.0)
+    discard = gitclient.Client(bench.hand(), bench.remote,
+                               "operator").submit_discard(running=True)
+    bridge._poll()  # pylint: disable=protected-access
+    release.set()
+    _drain(bridge)
+
+    payload = _payload(bench, request_id)
+    assert payload["status"] == gitproto.STATUS_REJECTED
+    assert [result["status"] for result in payload["results"]] == ["success"]
+    assert _payload(bench, discard)["discarded"] == 1

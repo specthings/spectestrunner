@@ -398,7 +398,12 @@ abandon a run which it serves.  The sequence then stops instead of starting the
 next step.  The rejected response carries the results of the steps which ran.
 The step which follows gets the status `unreached: discarded`, and the steps
 after it are skipped.  The results show which resources the sequence may have
-left active.
+left active.  A request which a discard stopped gets a rejected response even
+if its last step ended after the discard.
+
+A discarded request never runs again.  If the bridge cannot push its rejected
+response, it keeps the reason and the results and pushes them on a later poll.
+A restart of the bridge forgets them.
 
 ### Read log request
 

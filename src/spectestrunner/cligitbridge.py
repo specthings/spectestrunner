@@ -192,6 +192,7 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
         self.done: queue.Queue[tuple[_Job,
                                      Optional[Exception]]] = queue.Queue()
         self.answered = False
+        self.discards: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self.ring = logring.LogRing()
         logging.getLogger().addHandler(self.ring)
 
@@ -397,6 +398,32 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
         return self._publish(request_id, gitproto.STATUS_REJECTED, results
                              or [], reason)
 
+    def _reject_discarded(self, request_id: str, reason: str,
+                          results: list[dict[str, Any]]) -> None:
+        """
+        Reject the discarded request.  If the response cannot be pushed, keep
+        the reason and the results, so that a later poll pushes the response
+        and the request never runs again.
+        """
+        if not self._reject(request_id, reason, results):
+            self.discards[request_id] = (reason, results)
+
+    def _push_discards(self, pending: list[str]) -> list[str]:
+        """
+        Push the rejected responses of the discarded requests which are
+        still pending and return the pending requests which may run.  Forget
+        a discarded request which is no longer pending, since another bridge
+        answered it or the submitter withdrew it.
+        """
+        discarded = set(self.discards)
+        for request_id, (reason, results) in list(self.discards.items()):
+            if request_id not in pending or self._reject(
+                    request_id, reason, results):
+                del self.discards[request_id]
+        return [
+            request_id for request_id in pending if request_id not in discarded
+        ]
+
     def _complete(self,
                   request_id: str,
                   results: list[dict[str, Any]],
@@ -503,7 +530,8 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
         for other in list(self.queue):
             if self._rank(other) != 0 and _is_older(other):
                 self.queue.remove(other)
-                count += int(self._reject(other, reason))
+                self._reject_discarded(other, reason, [])
+                count += 1
         if payload.get("running", False):
             for job in self.running.values():
                 if job.reason is None and _is_older(job.request_id):
@@ -596,15 +624,16 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
             raise error
         request_id = job.request_id
         count = len(job.request_steps)
-        if job.reason is not None and len(job.results) < count:
+        if job.reason is not None:
             results = list(job.results)
-            results.append(
-                steps.bare_result(job.request_steps[len(results)],
-                                  f"{steps.STATUS_UNREACHED}discarded"))
-            results.extend(
-                steps.bare_result(step, steps.STATUS_SKIPPED)
-                for step in job.request_steps[len(results):])
-            self._reject(request_id, job.reason, results)
+            if len(results) < count:
+                results.append(
+                    steps.bare_result(job.request_steps[len(results)],
+                                      f"{steps.STATUS_UNREACHED}discarded"))
+                results.extend(
+                    steps.bare_result(step, steps.STATUS_SKIPPED)
+                    for step in job.request_steps[len(results):])
+            self._reject_discarded(request_id, job.reason, results)
         elif error is None:
             self._complete(request_id,
                            job.results,
@@ -688,7 +717,8 @@ class Bridge:  # pylint: disable=too-many-instance-attributes
         """ Rebuild the queue from the remote and return its references. """
         requests, responses = self._refs()
         pending = [
-            request_id for request_id in _pending(requests, responses)
+            request_id for request_id in self._push_discards(
+                _pending(requests, responses))
             if request_id not in self.running
         ]
         pending.sort(key=lambda request_id: (self._rank(request_id), -self.
