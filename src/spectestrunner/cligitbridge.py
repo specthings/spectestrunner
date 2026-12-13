@@ -25,12 +25,15 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 import argparse
+import dataclasses
 import logging
 import os
+import queue
 import signal
 import sys
+import threading
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import grpc
 from specitems import get_arguments
@@ -53,6 +56,13 @@ _SHORT_KINDS = (gitproto.KIND_DESCRIBE_TARGET, gitproto.KIND_READ_LOG)
 
 #: The reason of the response of a discarded request.
 _DISCARD_REASON = "the operator discarded all queued requests"
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"'{value}' is not positive")
+    return number
 
 
 def _get_arguments(argv: list[str]) -> argparse.Namespace:
@@ -79,6 +89,10 @@ def _get_arguments(argv: list[str]) -> argparse.Namespace:
                             help="the attempts per request before rejection",
                             type=int,
                             default=3)
+        parser.add_argument("--max-parallel",
+                            help="the run steps requests which run at once",
+                            type=_positive_int,
+                            default=4)
         parser.add_argument("--once",
                             help="process the pending requests and exit",
                             action="store_true")
@@ -125,8 +139,47 @@ def _pending(requests: dict[str, list[str]],
     ]
 
 
-class Bridge:
-    """ Polls a Git remote for requests and answers them through gRPC. """
+def _is_exclusive(payload: dict[str, Any]) -> bool:
+    """
+    Return whether the run steps request has to run alone.
+
+    An action or a wait step leaves state behind which a later step of the
+    same sequence depends on.  A request for another target of the same image
+    runner could change that state between the two steps.
+    """
+    return any(step["kind"] != steps.STEP_IMAGE for step in payload["steps"])
+
+
+@dataclasses.dataclass
+class _Job:  # pylint: disable=too-many-instance-attributes
+    """ Holds a run steps request which a worker thread runs. """
+    request_id: str
+    target: str
+    exclusive: bool
+    request_steps: list[dict[str, Any]]
+    context: steps.Context
+
+    #: The results of the steps which finished so far.
+    results: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+
+    #: The reason of the discard, if a discard request stops the job.
+    reason: Optional[str] = None
+
+    #: This event tells the worker to stop at the next step boundary.
+    discarded: threading.Event = dataclasses.field(
+        default_factory=threading.Event)
+
+
+class Bridge:  # pylint: disable=too-many-instance-attributes
+    """
+    Polls a Git remote for requests and answers them through gRPC.
+
+    The main thread runs every Git command and answers the discard, describe
+    target and malformed requests itself.  A worker thread runs each run steps
+    request.  The requests of one target run in the order of their age.  A
+    request which has to run alone waits until every other run finished, and
+    no younger run starts before it.
+    """
 
     def __init__(self, args: argparse.Namespace):
         self.args = args
@@ -134,6 +187,11 @@ class Bridge:
         self.repo.init()
         self.attempts: dict[str, int] = {}
         self.stop = False
+        self.queue: list[str] = []
+        self.running: dict[str, _Job] = {}
+        self.done: queue.Queue[tuple[_Job,
+                                     Optional[Exception]]] = queue.Queue()
+        self.answered = False
         self.ring = logring.LogRing()
         logging.getLogger().addHandler(self.ring)
 
@@ -148,23 +206,6 @@ class Bridge:
                             prune=True)
             local = self.repo.local_refs(gitproto.REF_PREFIX)
         return _classify(local)
-
-    def _run_steps(self, commit: str,
-                   payload: dict[str, Any]) -> list[dict[str, Any]]:
-        """ Run the steps of the request in order and return the results. """
-        gitproto.check_run_steps_request(payload)
-        request_steps = payload["steps"]
-        context = steps.Context(target=payload["target"],
-                                timeout=float(payload["timeout"]),
-                                data=self._load_images(commit, request_steps),
-                                request_id=commit)
-
-        # The channel belongs to the caller, since a sequence which is not
-        # run to its end would otherwise leave it to the garbage collector.
-        with grpc.insecure_channel(self.args.server_address) as channel:
-            return list(
-                steps.run_steps(GRPCServiceStub(channel), context,
-                                request_steps, lambda: self.stop))
 
     def _describe_target(self, request_id: str, payload: dict[str,
                                                               Any]) -> str:
@@ -344,28 +385,44 @@ class Bridge:
             logging.warning("%s is already answered by another bridge",
                             request_id)
         self.attempts.pop(request_id, None)
+        self.answered = True
         return True
 
-    def _count_attempt(self, request_id: str, reason: object) -> bool:
-        """
-        Record a failed attempt and reject the request past the limit.
-        Return whether the request is answered.
-        """
+    def _reject(self,
+                request_id: str,
+                reason: str,
+                results: Optional[list[dict[str, Any]]] = None) -> bool:
+        """ Push a rejected response and return whether it is answered. """
+        logging.error("reject %s: %s", request_id, reason)
+        return self._publish(request_id, gitproto.STATUS_REJECTED, results
+                             or [], reason)
+
+    def _complete(self,
+                  request_id: str,
+                  results: list[dict[str, Any]],
+                  files: Optional[dict[str, bytes]] = None,
+                  **details: Any) -> None:
+        """ Push a completed response or count a failed attempt. """
+        if not self._publish(request_id, gitproto.STATUS_COMPLETED, results,
+                             None, files, **details):
+            self._count_attempt(request_id, "the response was not pushed")
+
+    def _count_attempt(self, request_id: str, reason: object) -> None:
+        """ Record a failed attempt and reject the request past the limit. """
         attempt = self.attempts.get(request_id, 0) + 1
         self.attempts[request_id] = attempt
         if attempt < self.args.max_attempts:
             logging.warning("attempt %d for %s failed: %s", attempt,
                             request_id, reason)
-            return False
-        logging.error("reject %s after %d attempts: %s", request_id, attempt,
-                      reason)
-        return self._publish(request_id, gitproto.STATUS_REJECTED, [],
-                             f"{attempt} attempts failed, last: {reason}")
+            return
+        self._reject(request_id, f"{attempt} attempts failed, last: {reason}")
 
-    def _process(self, request_id: str) -> bool:
+    def _read(self, request_id: str) -> Optional[dict[str, Any]]:
         """
-        Run one request and push its response.  Return whether the request
-        is answered.
+        Return the payload of a well formed request.
+
+        A malformed request is rejected and an unreadable one counts a failed
+        attempt.  Both yield None.
         """
         try:
             message = self.repo.commit_message(request_id)
@@ -375,52 +432,272 @@ class Bridge:
             logging.debug("request %s is '%s' from '%s' for target '%s'",
                           request_id, kind, payload.get("submitter"),
                           payload.get("target"))
-            details: dict[str, Any] = {"kind": kind}
-            results: list[dict[str, Any]] = []
-            files: dict[str, bytes] = {}
             if kind == gitproto.KIND_RUN_STEPS:
-                results = self._run_steps(request_id, payload)
+                gitproto.check_run_steps_request(payload)
             elif kind == gitproto.KIND_DESCRIBE_TARGET:
-                details["description"] = self._describe_target(
-                    request_id, payload)
+                gitproto.check_describe_target_request(payload)
             elif kind == gitproto.KIND_READ_LOG:
-                details["logs"], files = self._read_log(payload)
+                gitproto.check_read_log_request(payload)
+            elif kind == gitproto.KIND_DISCARD:
+                gitproto.check_discard_request(payload)
             else:
                 raise gitproto.ProtocolError(f"unsupported kind '{kind}'")
-        except steps.Stopped as err:
-            logging.info("%s, so %s stays pending", err, request_id)
-            return False
-        except (gitproto.ProtocolError, steps.StepError) as err:
-            logging.error("reject %s: %s", request_id, err)
-            return self._publish(request_id, gitproto.STATUS_REJECTED, [],
-                                 str(err))
-        except (steps.TransientError, gitwire.GitError) as err:
-            return self._count_attempt(request_id, err)
-        if self._publish(request_id, gitproto.STATUS_COMPLETED, results, None,
-                         files, **details):
-            return True
-        return self._count_attempt(request_id, "the response was not pushed")
+        except gitproto.ProtocolError as err:
+            self._reject(request_id, str(err))
+            return None
+        except gitwire.GitError as err:
+            self._count_attempt(request_id, err)
+            return None
+        return payload
 
-    def _is_short(self, request_id: str) -> bool:
+    def _rank(self, request_id: str) -> int:
         """
-        Return whether the request runs no step.  A request which cannot be
-        read counts as a run, so that its processing rejects it in the order
-        of its age.
+        Return the rank of the request in the queue.  A discard request goes
+        first and a request which runs no step second.  A request which cannot
+        be read counts as a run, so that its processing rejects it in the
+        order of its age.
         """
         try:
             payload = gitproto.decode_request(
                 self.repo.commit_message(request_id))
         except (gitproto.ProtocolError, gitwire.GitError):
-            return False
-        return payload["kind"] in _SHORT_KINDS
+            return 2
+        kind = payload["kind"]
+        if kind == gitproto.KIND_DISCARD:
+            return 0
+        return 1 if kind in _SHORT_KINDS else 2
+
+    def _time(self, commit: str) -> Optional[int]:
+        """ Return the time of the commit, or None if it is unreadable. """
+        try:
+            return self.repo.commit_time(commit)
+        except gitwire.GitError as err:
+            logging.warning("could not read the time of %s: %s", commit, err)
+            return None
 
     def _age(self, commit: str) -> float:
         """ Return the age of the commit in seconds, or zero if unreadable. """
+        when = self._time(commit)
+        return 0.0 if when is None else time.time() - when
+
+    def _discard_older(self, request_id: str, payload: dict[str, Any]) -> int:
+        """
+        Discard the requests which are not younger than the discard request
+        and return their number.  Another discard request is not discarded.
+
+        A queued request gets a rejected response at once.  A running request
+        stops at the next step boundary and its worker answers it.  A running
+        image step runs to its end, since the server finishes it anyway.
+        """
+        limit = self._time(request_id)
+        if limit is None:
+            limit = sys.maxsize
+        reason = (f"the discard request {request_id} of "
+                  f"'{payload.get('submitter')}' discarded it")
+
+        def _is_older(other: str) -> bool:
+            when = self._time(other)
+            return when is not None and when <= limit
+
+        count = 0
+        for other in list(self.queue):
+            if self._rank(other) != 0 and _is_older(other):
+                self.queue.remove(other)
+                count += int(self._reject(other, reason))
+        if payload.get("running", False):
+            for job in self.running.values():
+                if job.reason is None and _is_older(job.request_id):
+                    logging.info("stop %s at the next step boundary",
+                                 job.request_id)
+                    job.reason = reason
+                    job.discarded.set()
+                    count += 1
+        logging.info("discarded %d requests for %s", count, request_id)
+        return count
+
+    def _serve(self, request_id: str, payload: dict[str, Any]) -> None:
+        """ Answer a request which runs no step in this thread. """
+        kind = payload["kind"]
+        details: dict[str, Any] = {"kind": kind}
+        files: dict[str, bytes] = {}
         try:
-            return time.time() - self.repo.commit_time(commit)
+            if kind == gitproto.KIND_DISCARD:
+                details["discarded"] = self._discard_older(request_id, payload)
+            elif kind == gitproto.KIND_READ_LOG:
+                details["logs"], files = self._read_log(payload)
+            else:
+                details["description"] = self._describe_target(
+                    request_id, payload)
+        except steps.StepError as err:
+            self._reject(request_id, str(err))
+            return
+        except steps.TransientError as err:
+            self._count_attempt(request_id, err)
+            return
+        self._complete(request_id, [], files, **details)
+
+    def _work(self, job: _Job) -> None:
+        """ Run the steps of the job in a worker thread. """
+
+        def _is_stopped() -> bool:
+            return self.stop or job.discarded.is_set()
+
+        error: Optional[Exception] = None
+        with self.ring.track(job.request_id):
+            try:
+                # The channel belongs to the worker, since a sequence which is
+                # not run to its end would otherwise leave it to the garbage
+                # collector.
+                with grpc.insecure_channel(
+                        self.args.server_address) as channel:
+                    for result in steps.run_steps(GRPCServiceStub(channel),
+                                                  job.context,
+                                                  job.request_steps,
+                                                  _is_stopped):
+                        job.results.append(result)
+                        if job.discarded.is_set():
+                            break
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                error = err
+        self.done.put((job, error))
+
+    def _start(self, request_id: str, payload: dict[str, Any],
+               exclusive: bool) -> Optional[_Job]:
+        """ Start a worker for the run steps request and return its job. """
+        try:
+            data = self._load_images(request_id, payload["steps"])
+        except gitproto.ProtocolError as err:
+            self._reject(request_id, str(err))
+            return None
         except gitwire.GitError as err:
-            logging.warning("could not read the time of %s: %s", commit, err)
-            return 0.0
+            self._count_attempt(request_id, err)
+            return None
+        job = _Job(request_id=request_id,
+                   target=payload["target"],
+                   exclusive=exclusive,
+                   request_steps=payload["steps"],
+                   context=steps.Context(target=payload["target"],
+                                         timeout=float(payload["timeout"]),
+                                         data=data,
+                                         request_id=request_id))
+        logging.info("start %s on %s%s", request_id, job.target,
+                     " alone" if exclusive else "")
+        self.running[request_id] = job
+        threading.Thread(target=self._work,
+                         args=(job, ),
+                         name=f"bridge-{request_id[:12]}",
+                         daemon=True).start()
+        return job
+
+    def _finish(self, job: _Job, error: Optional[Exception]) -> None:
+        """ Answer the request of a job which its worker ended. """
+        if error is not None and not isinstance(
+                error, (steps.Stopped, steps.TransientError)):
+            raise error
+        request_id = job.request_id
+        count = len(job.request_steps)
+        if job.reason is not None and len(job.results) < count:
+            results = list(job.results)
+            results.append(
+                steps.bare_result(job.request_steps[len(results)],
+                                  f"{steps.STATUS_UNREACHED}discarded"))
+            results.extend(
+                steps.bare_result(step, steps.STATUS_SKIPPED)
+                for step in job.request_steps[len(results):])
+            self._reject(request_id, job.reason, results)
+        elif error is None:
+            self._complete(request_id,
+                           job.results,
+                           kind=gitproto.KIND_RUN_STEPS)
+        elif isinstance(error, steps.Stopped):
+            logging.info("%s, so %s stays pending", error, request_id)
+        else:
+            self._count_attempt(request_id, error)
+
+    def _take(self, request_id: str) -> bool:
+        """
+        Remove the request from the queue and return whether it is still
+        submitted.  A submitter withdraws a request while it waits.
+        """
+        self.queue.remove(request_id)
+        if self.repo.remote_refs(self.args.remote,
+                                 gitproto.request_ref_pattern(request_id)):
+            return True
+        logging.info("skip withdrawn %s", request_id)
+        return False
+
+    def _dispatch(self) -> None:
+        """ Start every queued request which may start now. """
+        runs = list(self.running.values())
+        busy = {job.target for job in runs}
+        barrier = any(job.exclusive for job in runs)
+        for request_id in list(self.queue):
+            if self.stop:
+                logging.debug("stop before %s", request_id)
+                return
+            if request_id not in self.queue:
+                continue
+            with self.ring.track(request_id):
+                payload = self._read(request_id)
+                if payload is None:
+                    self.queue.remove(request_id)
+                    continue
+                if payload["kind"] != gitproto.KIND_RUN_STEPS:
+                    if self._take(request_id):
+                        self._serve(request_id, payload)
+                    continue
+                if barrier:
+                    continue
+                exclusive = _is_exclusive(payload)
+                if exclusive and runs:
+                    barrier = True
+                    continue
+                if not exclusive and (payload["target"] in busy
+                                      or len(runs) >= self.args.max_parallel):
+                    continue
+                if not self._take(request_id):
+                    continue
+                job = self._start(request_id, payload, exclusive)
+            if job is not None:
+                runs.append(job)
+                busy.add(job.target)
+                barrier = exclusive
+
+    def _guard(self, action: Callable[[], Any]) -> None:
+        """ Run the action and log a Git error instead of raising it. """
+        try:
+            action()
+        except gitwire.GitError as err:
+            logging.error("%s", err)
+
+    def _collect(self, timeout: Optional[float]) -> None:
+        """
+        Wait up to the timeout for a worker to end, answer its request and
+        start what may start afterwards.
+        """
+        try:
+            job, error = self.done.get(timeout=timeout)
+        except queue.Empty:
+            return
+        del self.running[job.request_id]
+        with self.ring.track(job.request_id):
+            self._finish(job, error)
+        self._guard(self._dispatch)
+
+    def _fetch(self) -> tuple[dict[str, list[str]], dict[str, str]]:
+        """ Rebuild the queue from the remote and return its references. """
+        requests, responses = self._refs()
+        pending = [
+            request_id for request_id in _pending(requests, responses)
+            if request_id not in self.running
+        ]
+        pending.sort(key=lambda request_id: (self._rank(request_id), -self.
+                                             _age(request_id), request_id))
+        logging.debug("fetch: %d requests, %d answered, %d running, queue %s",
+                      len(requests), len(responses), len(self.running),
+                      pending)
+        self.queue = pending
+        return requests, responses
 
     def _reap(self, requests: dict[str, list[str]],
               responses: dict[str, str]) -> None:
@@ -433,7 +710,7 @@ class Bridge:
             for ref in requests.get(request_id, []):
                 self._delete(ref)
         for request_id, refs in requests.items():
-            if request_id in responses:
+            if request_id in responses or request_id in self.running:
                 continue
             if self._age(request_id) < self.args.response_retention:
                 continue
@@ -447,43 +724,29 @@ class Bridge:
         except gitwire.GitError as err:
             logging.warning("could not delete %s: %s", ref, err)
 
-    def _is_withdrawn(self, request_id: str) -> bool:
-        """
-        Return whether the remote has no request reference of the request.
-        A submitter withdraws a request while the bridge runs an earlier one
-        of the same poll.
-        """
-        return not self.repo.remote_refs(
-            self.args.remote, gitproto.request_ref_pattern(request_id))
+    def _poll(self) -> None:
+        """ Poll the remote once and start what may start. """
+        requests, responses = self._fetch()
+        self._dispatch()
+        self._reap(requests, responses)
 
     def tick(self) -> bool:
         """
-        Poll the remote once and process everything which is pending.
-        Return whether a request is answered.
+        Poll the remote once and process everything which is pending.  The
+        call returns when every request which it started ended.  Return
+        whether a request is answered.
 
         A submitter may push its next request while the bridge runs the
         previous one.  The pending requests are read once at the start, so
         such a request waits for the next tick.
         """
-        requests, responses = self._refs()
-        pending = _pending(requests, responses)
-        pending.sort(key=lambda request_id: (not self._is_short(
-            request_id), -self._age(request_id), request_id))
-        logging.debug("tick: %d requests, %d answered, pending %s",
-                      len(requests), len(responses), pending)
-        answered = False
-        for request_id in pending:
-            if self.stop:
-                logging.debug("stop before %s", request_id)
-                return answered
-            if self._is_withdrawn(request_id):
-                logging.info("skip withdrawn %s", request_id)
-                continue
-            with self.ring.track(request_id):
-                if self._process(request_id):
-                    answered = True
+        self.answered = False
+        requests, responses = self._fetch()
+        self._guard(self._dispatch)
+        while self.running:
+            self._collect(None)
         self._reap(requests, responses)
-        return answered
+        return self.answered
 
     def discard(self) -> int:
         """
@@ -509,23 +772,25 @@ class Bridge:
 
     def run(self) -> None:
         """
-        Poll the remote until the process is asked to stop.  A tick which
-        answers a request is followed by the next tick at once, since its
-        submitter may wait with the next request.
+        Poll the remote until the process is asked to stop.  After the stop,
+        wait for the running requests.
+
+        An answer is followed by the next poll at once, since its submitter
+        may wait with the next request.  A transient failure answers nothing,
+        so its retries keep the poll interval.
         """
+        if self.args.once:
+            self._guard(self.tick)
+            return
         while not self.stop:
-            try:
-                answered = self.tick()
-            except gitwire.GitError as err:
-                logging.error("%s", err)
-                answered = False
-            if self.args.once:
-                return
-            if answered:
-                continue
+            self.answered = False
+            self._guard(self._poll)
             deadline = time.monotonic() + self.args.poll_interval
-            while not self.stop and time.monotonic() < deadline:
-                time.sleep(min(1.0, deadline - time.monotonic()))
+            while (not self.stop and not self.answered
+                   and time.monotonic() < deadline):
+                self._collect(min(1.0, deadline - time.monotonic()))
+        while self.running:
+            self._collect(None)
 
 
 def _discard(bridge: Bridge) -> int:
@@ -548,7 +813,7 @@ def cligitbridge(argv: list[str] = sys.argv) -> int:
     bridge = Bridge(args)
 
     def _stop(_signum, _frame):
-        logging.info("stop requested, finishing the current request")
+        logging.info("stop requested, finishing the running requests")
         bridge.stop = True
 
     for signum in (signal.SIGINT, signal.SIGTERM):

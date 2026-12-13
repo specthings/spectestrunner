@@ -47,6 +47,9 @@ KIND_DESCRIBE_TARGET = "describe-target"
 #: the test server.
 KIND_READ_LOG = "read-log"
 
+#: The request kind which discards the requests queued before it.
+KIND_DISCARD = "discard"
+
 #: The response status of a completed request.
 STATUS_COMPLETED = "completed"
 
@@ -247,6 +250,23 @@ def encode_read_log_request(submitter: str, begin_time: float, end_time: float,
         })
 
 
+def encode_discard_request(submitter: str, running: bool) -> str:
+    """
+    Return the commit message of a discard request.  If running is true, the
+    request also stops the running requests.  The nonce has the purpose of
+    the one of a run steps request.
+    """
+    scope = "the queued and running" if running else "the queued"
+    return encode_message(
+        f"spectest: request to discard {scope} requests", _REQUEST_BEGIN, {
+            "version": VERSION,
+            "kind": KIND_DISCARD,
+            "submitter": submitter,
+            "nonce": secrets.token_hex(_NONCE_BYTES),
+            "running": running,
+        })
+
+
 def decode_request(message: str) -> dict[str, Any]:
     """ Return the request payload of the commit message. """
     payload = decode_message(message, _REQUEST_BEGIN)
@@ -299,6 +319,12 @@ def check_read_log_request(payload: dict[str, Any]) -> None:
                   bool) or not isinstance(max_records, int) or max_records < 0:
         raise ProtocolError(
             "the request has no non-negative 'max_records' integer")
+
+
+def check_discard_request(payload: dict[str, Any]) -> None:
+    """ Raise a protocol error if the discard request is malformed. """
+    if not isinstance(payload.get("running", False), bool):
+        raise ProtocolError("the request has no 'running' boolean")
 
 
 def check_run_steps_request(payload: dict[str, Any]) -> None:

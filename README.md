@@ -56,10 +56,9 @@ A wait lets the hardware settle between two runs.  It delays only the sequence
 it belongs to, and the resources the sequence activated stay claimed for its
 duration.
 
-With `spectestgitrun` the wait happens on the bridge, which serves the requests
-of everybody one after the other, so **a wait holds up the whole bench for its
-duration**.  Keep the waits short and remember that the bridge has no limit of
-its own.  A wait which is longer than `--wait-timeout` makes the command give up
+With `spectestgitrun` the wait happens on the bridge.  A sequence with a wait or
+an action runs alone, so **a wait holds up the whole bench for its duration**.
+Keep the waits short and remember that the bridge has no limit of its own.  A wait which is longer than `--wait-timeout` makes the command give up
 before the response arrives.  It warns about this, and the response is still
 collectable later with `--collect`.
 
@@ -129,6 +128,10 @@ requests are then still there.
 Use `--no-wait` to print the request identifier and exit, and `--collect` to
 report the response of a request which was submitted before.
 
+Use `--discard-queue` to discard the requests which wait on the bridge, and
+`--discard-running` to discard the running requests as well.  Both take no
+steps.  See the *Discard request* section below.
+
 Note that `--wait` used to be an unambiguous abbreviation of `--wait-timeout`
 and now appends a step instead.  Spell `--wait-timeout` out.
 
@@ -155,6 +158,15 @@ them through gRPC.  Run it next to the test server, for example:
 ```
 spectestgitbridge --remote=git@host:bench.git --work-dir=/var/lib/spectest/bridge.git
 ```
+
+The bridge runs the requests of different targets at the same time.  The
+requests of one target run in the order of their age.  A request with an action
+or a wait step runs alone.  It waits until every running request ended, and no
+younger request starts before it ends.  An action or a wait leaves state behind
+which a later step of the sequence depends on, and two targets can share one
+board.  `--max-parallel` limits the requests which run at once and defaults to
+4.  Keep it below the size of the thread pool of the test server.  A run blocks
+one thread of that pool for its duration.
 
 Use `--discard` to answer every queued request with a rejected response and
 exit.  The bridge runs no step and contacts no test server in this mode.  It
@@ -348,15 +360,45 @@ The bridge asks the test server for the description through gRPC. A completed
 response carries it as the `description` string and has an empty `results`
 list.
 
-The bridge answers the pending describe target requests of a poll before the
-pending run requests of that poll. A describe target request which arrives
-during a poll waits for all requests of that poll. The next poll answers it
-first.
+The bridge answers a describe target request before it starts any run request
+of the same poll.  It does not wait for a request which runs, so the next poll
+answers a describe target request which arrives while requests run.
 
-A poll which answers a request is followed by the next poll at once. A
-submitter which waits for its response and then pushes its next request
-therefore waits for no `--poll-interval`. The bridge waits for the poll
-interval only after a poll which answered nothing.
+An answer is followed by the next poll at once.  A submitter which waits for
+its response and then pushes its next request therefore waits for no
+`--poll-interval`.  The bridge waits for the poll interval only while it
+answers nothing.
+
+### Discard request
+
+A request of the kind `discard` discards the requests which are not younger
+than it.  Its commit has an empty tree:
+
+```
+spectest: request to discard the queued requests
+
+--- spectest-request ---
+version: 1
+kind: discard
+submitter: sebhub-at-workstation
+nonce: 0c6d17f2b95e...
+running: false
+--- end ---
+```
+
+The bridge answers a discard request before every other request of a poll.  It
+rejects every queued request with a commit time up to the one of the discard
+request.  The reason names the discard request and its submitter.  It never
+discards another discard request.  A completed response carries the number of
+discarded requests as `discarded`.
+
+With `running: true`, the discard also stops the running requests.  A wait
+ends at once.  Another step runs to its end, since the test server does not
+abandon a run which it serves.  The sequence then stops instead of starting the
+next step.  The rejected response carries the results of the steps which ran.
+The step which follows gets the status `unreached: discarded`, and the steps
+after it are skipped.  The results show which resources the sequence may have
+left active.
 
 ### Read log request
 
@@ -381,7 +423,7 @@ max_records: 0
 ```
 
 The bridge stores its own log records in a ring of fixed size.  It tags each
-record with the identifier of the request which it processes at that time.
+record with the identifiers of the requests which it processes at that time.
 A restart of the bridge or of the test server empties its ring.  A test server
 which does not answer does not cause another attempt of the request.  A
 completed response has an empty `results` list and a `logs` list with one entry
@@ -408,9 +450,10 @@ target request.
 
 The module `spectestrunner.gitclient` gives other programs the submitter side of
 the transport. A `Client` holds the local repository, the remote, the submitter,
-the wait timeout and the poll interval. `run_steps()`, `describe_target()` and
-`read_log()` submit a request, wait for the response and delete both references. A request
-without a response in time is withdrawn and raises `WaitTimeout`. A rejected
+the wait timeout and the poll interval. `run_steps()`, `describe_target()`,
+`read_log()` and `discard()` submit a request, wait for the response and delete
+both references. A request without a response in time is withdrawn and raises
+`WaitTimeout`. A rejected
 request raises `Rejected`.
 
 `submit_run_steps()` pushes a request and returns its identifier.
@@ -421,8 +464,7 @@ time between the two.
 
 ### Failures
 
-The bridge checks the request reference again before it runs a request of a
-poll. It skips a request which the submitter withdrew in the meantime.
+The bridge checks the request reference again before it starts a request. It skips a request which the submitter withdrew in the meantime.
 
 The bridge answers a request which it can never run, for example one with a
 malformed YAML document, an unknown kind, or a digest mismatch, with a rejected
@@ -439,7 +481,9 @@ an attempt, so the next run of the bridge repeats the whole request.  A long
 wait therefore widens the window in which a restart repeats the steps which
 already ran.
 
-An operator discards the queue with `spectestgitbridge --discard`.  The bridge
+An operator on the bridge host discards the queue with
+`spectestgitbridge --discard` while the bridge does not run.  A submitter
+discards it through the remote with `spectestgitrun --discard-queue`.  The bridge
 answers every queued request with a rejected response whose reason is `the
 operator discarded all queued requests`.  A discard does not stop a request
 which already runs on the hardware.  The bridge discards the results of that

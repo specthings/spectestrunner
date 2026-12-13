@@ -30,6 +30,7 @@ import os
 import signal
 import stat
 import subprocess
+import threading
 import time
 
 import grpc
@@ -750,6 +751,7 @@ def _arguments(bench, **overrides):
         "poll_interval": 0.01,
         "response_retention": 1e9,
         "max_attempts": 3,
+        "max_parallel": 4,
         "once": True,
         "discard": False,
     }
@@ -853,12 +855,12 @@ def test_run_polls_until_signalled(bench, monkeypatch, capsys):
     capsys.readouterr()
     ticks = []
 
-    def _tick(self):
+    def _poll(self):
         ticks.append(self)
         if len(ticks) > 1:
             os.kill(os.getpid(), signal.SIGTERM)
 
-    monkeypatch.setattr(cligitbridge.Bridge, "tick", _tick)
+    monkeypatch.setattr(cligitbridge.Bridge, "_poll", _poll)
     assert cligitbridge.cligitbridge([
         "spectestgitbridge", "--remote", bench.remote, "--work-dir",
         str(bench.tmp_path / "bridge.git"), "--poll-interval", "0.05"
@@ -887,26 +889,26 @@ def test_tick_reports_rejected_requests(bench):
 
 
 def test_run_polls_at_once_after_an_answer(bench, monkeypatch):
-    """ The loop skips the wait after a tick which answered a request. """
+    """ The loop skips the wait after a poll which answered a request. """
     answers = [True, True, False, False]
     events = []
 
-    def _tick(self):
+    def _poll(self):
         answered = answers.pop(0)
-        events.append(f"tick {answered}")
+        events.append(f"poll {answered}")
+        self.answered = answered
         self.stop = not answers
-        return answered
 
-    def _sleep(_seconds):
+    def _collect(_self, _timeout):
         if not events[-1].startswith("wait"):
             events.append("wait")
 
-    monkeypatch.setattr(cligitbridge.Bridge, "tick", _tick)
-    monkeypatch.setattr(cligitbridge.time, "sleep", _sleep)
+    monkeypatch.setattr(cligitbridge.Bridge, "_poll", _poll)
+    monkeypatch.setattr(cligitbridge.Bridge, "_collect", _collect)
     cligitbridge.Bridge(_arguments(bench, once=False,
                                    poll_interval=0.01)).run()
     assert events == [
-        "tick True", "tick True", "tick False", "wait", "tick False"
+        "poll True", "poll True", "poll False", "wait", "poll False"
     ]
 
 
@@ -1582,3 +1584,405 @@ def test_malformed_read_log_is_rejected(bench, overrides, reason):
     assert payload["status"] == gitproto.STATUS_REJECTED
     assert reason in payload["reason"]
     assert not _Stub.requests
+
+
+class _Recorder:
+    """ Records the order and the overlap of the image runs of the stub. """
+
+    def __init__(self, monkeypatch, hold=0.05, hook=None):
+        self.events = []
+        self.active = 0
+        self.most = 0
+        self.lock = threading.Lock()
+        run_image = _Stub.request_run_image
+
+        def _run(stub, request, timeout=None, metadata=()):
+            name = os.path.basename(request.path)
+            with self.lock:
+                self.events.append(("start", name))
+                self.active += 1
+                self.most = max(self.most, self.active)
+            try:
+                if hook is not None:
+                    hook(name)
+                time.sleep(hold)
+                return run_image(stub, request, timeout, metadata)
+            finally:
+                with self.lock:
+                    self.active -= 1
+                    self.events.append(("end", name))
+
+        monkeypatch.setattr(_Stub, "request_run_image", _run)
+
+    def index(self, event, name):
+        """ Return the position of the event of the image. """
+        return self.events.index((event, name))
+
+
+def _submit_to(bench, capsys, target, name, *extra):
+    """ Submit one image to the target and return the request identifier. """
+    assert bench.submit("--no-wait", "--target", target, *extra, "--image",
+                        bench.image(name, name.encode())) == cligitrun.EXIT_OK
+    return capsys.readouterr().out.strip()
+
+
+def _at(monkeypatch, offset):
+    """ Give the commits which follow a time relative to now. """
+    monkeypatch.setenv("GIT_COMMITTER_DATE",
+                       f"@{int(time.time()) + offset} +0000")
+
+
+def _payload(bench, request_id):
+    """ Return the payload of the response of the request. """
+    repo = gitwire.Repository(str(bench.tmp_path / "bridge.git"))
+    commit = bench.refs()[gitproto.response_ref(request_id)]
+    return gitproto.decode_response(repo.commit_message(commit))
+
+
+def test_targets_run_in_parallel(bench, capsys, monkeypatch):
+    """ The requests of two targets run at the same time. """
+    meet = threading.Barrier(2, timeout=10.0)
+    _Recorder(monkeypatch, hook=lambda _name: meet.wait())
+    first = _submit_to(bench, capsys, "t/a", "a.exe")
+    second = _submit_to(bench, capsys, "t/b", "b.exe")
+    assert bench.bridge() == EXIT_OK
+    for request_id in (first, second):
+        assert _payload(bench,
+                        request_id)["status"] == gitproto.STATUS_COMPLETED
+
+
+def test_one_target_runs_in_order(bench, capsys, monkeypatch):
+    """ The requests of one target run one after the other by age. """
+    recorder = _Recorder(monkeypatch)
+    _at(monkeypatch, -2)
+    _submit_to(bench, capsys, "t/a", "a.exe")
+    _at(monkeypatch, -1)
+    _submit_to(bench, capsys, "t/a", "b.exe")
+    bench.bridge()
+    assert recorder.most == 1
+    assert recorder.index("end", "a.exe") < recorder.index("start", "b.exe")
+
+
+def test_max_parallel_limits_the_runs(bench, capsys, monkeypatch):
+    """ No more requests run at once than the limit allows. """
+    recorder = _Recorder(monkeypatch, hold=0.2)
+    for name in ("a", "b", "c"):
+        _submit_to(bench, capsys, f"t/{name}", f"{name}.exe")
+    bench.bridge("--max-parallel", "2")
+    assert recorder.most == 2
+    assert len(_Stub.requests) == 3
+
+
+def test_max_parallel_must_be_positive(bench):
+    """ A limit below one is a usage error. """
+    with pytest.raises(SystemExit):
+        bench.bridge("--max-parallel", "0")
+
+
+def test_sequence_with_an_action_runs_alone(bench, capsys, monkeypatch):
+    """
+    A request with an action step waits for the older run and holds back the
+    younger one of another target.
+    """
+    recorder = _Recorder(monkeypatch)
+    _at(monkeypatch, -3)
+    _submit_to(bench, capsys, "t/a", "a.exe")
+    _at(monkeypatch, -2)
+    _submit_to(bench, capsys, "t/b", "b.exe", "--action", f"{_PEER}:status")
+    _at(monkeypatch, -1)
+    _submit_to(bench, capsys, "t/c", "c.exe")
+    bench.bridge()
+    assert recorder.most == 1
+    assert recorder.index("end", "a.exe") < recorder.index("start", "b.exe")
+    assert recorder.index("end", "b.exe") < recorder.index("start", "c.exe")
+
+
+def test_sequence_with_an_action_starts_when_idle(bench, capsys, monkeypatch):
+    """ A request which runs alone starts at once if nothing runs. """
+    recorder = _Recorder(monkeypatch)
+    _at(monkeypatch, -2)
+    _submit_to(bench, capsys, "t/b", "b.exe", "--wait", "0")
+    _at(monkeypatch, -1)
+    _submit_to(bench, capsys, "t/c", "c.exe")
+    bench.bridge()
+    assert recorder.index("end", "b.exe") < recorder.index("start", "c.exe")
+
+
+def test_discard_request_rejects_the_older_queue(bench, capsys, monkeypatch):
+    """ A discard request rejects every request which is not younger. """
+    older = _submit_to(bench, capsys, "t/a", "a.exe")
+    describe = gitclient.Client(bench.hand(), bench.remote,
+                                "tester").submit_describe_target("t/a")
+    discard = gitclient.Client(bench.hand(), bench.remote,
+                               "operator").submit_discard()
+    _at(monkeypatch, 60)
+    younger = _submit_to(bench, capsys, "t/a", "b.exe")
+    bench.bridge()
+
+    for request_id in (older, describe):
+        payload = _payload(bench, request_id)
+        assert payload["status"] == gitproto.STATUS_REJECTED
+        assert discard in payload["reason"]
+        assert "'operator'" in payload["reason"]
+    payload = _payload(bench, discard)
+    assert payload["status"] == gitproto.STATUS_COMPLETED
+    assert payload["kind"] == gitproto.KIND_DISCARD
+    assert payload["discarded"] == 2
+    assert _payload(bench, younger)["status"] == gitproto.STATUS_COMPLETED
+    assert len(_Stub.requests) == 1
+
+
+def _gate(monkeypatch):
+    """ Hold the first image run until the event is set. """
+    release = threading.Event()
+    entered = threading.Event()
+
+    def _hook(name):
+        if name == "a.exe":
+            entered.set()
+            assert release.wait(10.0)
+
+    _Recorder(monkeypatch, hold=0.0, hook=_hook)
+    return entered, release
+
+
+def _drain(bridge):
+    while bridge.running:
+        bridge._collect(None)  # pylint: disable=protected-access
+
+
+def _three_images(bench, capsys):
+    assert bench.submit("--no-wait",
+                        images=[
+                            bench.image("a.exe", b"a"),
+                            bench.image("b.exe", b"b"),
+                            bench.image("c.exe", b"c")
+                        ]) == cligitrun.EXIT_OK
+    return capsys.readouterr().out.strip()
+
+
+def test_discard_stops_a_running_request(bench, capsys, monkeypatch):
+    """ A running request stops at the next step boundary. """
+    entered, release = _gate(monkeypatch)
+    request_id = _three_images(bench, capsys)
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    bridge._poll()  # pylint: disable=protected-access
+    assert entered.wait(10.0)
+    client = gitclient.Client(bench.hand(), bench.remote, "operator")
+    _at(monkeypatch, 0)
+    discard = client.submit_discard(running=True)
+    _at(monkeypatch, 1)
+    again = client.submit_discard(running=True)
+    bridge._poll()  # pylint: disable=protected-access
+    release.set()
+    _drain(bridge)
+
+    # The second discard finds the request stopped already.
+    assert _payload(bench, again)["discarded"] == 0
+    payload = _payload(bench, request_id)
+    assert payload["status"] == gitproto.STATUS_REJECTED
+    assert discard in payload["reason"]
+    assert [result["status"] for result in payload["results"]
+            ] == ["success", "unreached: discarded", steps.STATUS_SKIPPED]
+    assert _payload(bench, discard)["discarded"] == 1
+    assert len(_Stub.requests) == 1
+
+
+def test_discard_of_the_queue_lets_a_run_finish(bench, capsys, monkeypatch):
+    """ A discard without the running requests leaves a run alone. """
+    entered, release = _gate(monkeypatch)
+    request_id = _three_images(bench, capsys)
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    bridge._poll()  # pylint: disable=protected-access
+    assert entered.wait(10.0)
+    discard = gitclient.Client(bench.hand(), bench.remote,
+                               "operator").submit_discard()
+    bridge._poll()  # pylint: disable=protected-access
+    release.set()
+    _drain(bridge)
+
+    assert _payload(bench, request_id)["status"] == gitproto.STATUS_COMPLETED
+    assert _payload(bench, discard)["discarded"] == 0
+    assert len(_Stub.requests) == 3
+
+
+def test_discard_ends_a_running_wait(bench, capsys, monkeypatch):
+    """ A discard ends a wait at once. """
+    monkeypatch.setattr(steps, "WAIT_SLICE", 0.01)
+    assert bench.submit("--no-wait", "--wait", "3600", "--image",
+                        bench.image("a.exe", b"a")) == cligitrun.EXIT_OK
+    request_id = capsys.readouterr().out.strip()
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    bridge._poll()  # pylint: disable=protected-access
+    gitclient.Client(bench.hand(), bench.remote,
+                     "operator").submit_discard(running=True)
+    bridge.tick()
+
+    payload = _payload(bench, request_id)
+    assert payload["status"] == gitproto.STATUS_REJECTED
+    assert [result["status"] for result in payload["results"]
+            ] == ["unreached: discarded", steps.STATUS_SKIPPED]
+    assert not _Stub.requests
+
+
+def test_discard_with_unreadable_commit_times(bench, capsys):
+    """ An unreadable request is no older request of a discard. """
+    request_id = _submit_to(bench, capsys, "t/a", "a.exe")
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    # pylint: disable=protected-access
+    bridge._fetch()
+    bridge.queue = [request_id, "0" * 40]
+    assert bridge._discard_older("1" * 40, {}) == 1
+    assert bridge.queue == ["0" * 40]
+    assert _payload(bench, request_id)["status"] == gitproto.STATUS_REJECTED
+
+
+def test_malformed_discard_request_is_rejected(bench):
+    """ The running flag of a discard request is a boolean. """
+    hand = bench.hand()
+    message = gitproto.encode_message(
+        "spectest: bogus", "--- spectest-request ---", {
+            "version": gitproto.VERSION,
+            "kind": gitproto.KIND_DISCARD,
+            "running": "yes",
+        })
+    commit = hand.commit_tree(hand.make_tree({}), message)
+    bench.push(commit, gitproto.request_ref("tester", commit))
+    bench.bridge()
+    payload = _discarded(bench, commit)
+    assert payload["status"] == gitproto.STATUS_REJECTED
+    assert "'running' boolean" in payload["reason"]
+
+
+def test_unreadable_request_counts_an_attempt(bench):
+    """ A request commit which is not there counts a failed attempt. """
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    # pylint: disable=protected-access
+    assert bridge._read("0" * 40) is None
+    assert bridge.attempts == {"0" * 40: 1}
+
+
+def test_unloadable_images_count_an_attempt(bench, capsys, monkeypatch):
+    """ A Git error while the images load counts a failed attempt. """
+    request_id = _submit_to(bench, capsys, "t/a", "a.exe")
+    bridge = cligitbridge.Bridge(_arguments(bench))
+
+    def _fail(_commit, _steps):
+        raise gitwire.GitError("broken")
+
+    monkeypatch.setattr(bridge, "_load_images", _fail)
+    bridge.tick()
+    assert bridge.attempts == {request_id: 1}
+    assert not _Stub.requests
+
+
+def test_unexpected_worker_error_is_raised(bench, capsys):
+    """ An error which no rule covers ends the bridge. """
+    _submit_to(bench, capsys, "t/a", "a.exe")
+    _Stub.image_error = KeyError("bug")
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    with pytest.raises(KeyError, match="bug"):
+        bridge.tick()
+
+
+def test_withdrawn_describe_request_is_skipped(bench):
+    """ A describe target request withdrawn before its turn does not run. """
+    client = gitclient.Client(bench.hand(), bench.remote, "tester")
+    request_id = client.submit_describe_target("t/a")
+    bridge = cligitbridge.Bridge(_arguments(bench))
+    bridge._fetch()  # pylint: disable=protected-access
+    client.cleanup(request_id)
+    bridge._dispatch()  # pylint: disable=protected-access
+    assert not _Stub.requests
+    assert not bench.refs()
+
+
+def test_stop_waits_for_the_running_requests(bench, capsys):
+    """ A stop of the loop answers the requests which still run. """
+    request_id = _submit_to(bench, capsys, "t/a", "a.exe")
+    bridge = cligitbridge.Bridge(_arguments(bench, once=False))
+    run_image = _Stub.request_run_image
+
+    def _stop(stub, request, timeout=None, metadata=()):
+        bridge.stop = True
+        time.sleep(0.2)
+        return run_image(stub, request, timeout, metadata)
+
+    _Stub.request_run_image = _stop
+    try:
+        bridge.run()
+    finally:
+        _Stub.request_run_image = run_image
+    assert _payload(bench, request_id)["status"] == gitproto.STATUS_COMPLETED
+
+
+def test_submitter_discards_the_queue(bench, capsys):
+    """ The submitter command pushes a discard request and reports it. """
+    _submit_to(bench, capsys, "t/a", "a.exe")
+    assert bench.submit("--no-wait", "--discard-running") == EXIT_OK
+    discard = capsys.readouterr().out.strip()
+    bench.bridge()
+    assert bench.submit("--collect", discard) == EXIT_OK
+    assert "discarded 1 requests" in capsys.readouterr().err
+
+
+def test_discard_takes_no_steps(bench):
+    """ A discard with steps is a usage error. """
+    assert bench.submit("--discard-queue",
+                        images=[bench.image("a.exe",
+                                            b"a")]) == cligitrun.EXIT_USAGE
+
+
+def test_client_discards_the_queue(bench, capsys, monkeypatch):
+    """ The client returns the number of discarded requests. """
+    _submit_to(bench, capsys, "t/a", "a.exe")
+    client = _client(bench, monkeypatch)
+    assert client.discard() == 1
+
+
+def test_discarded_must_be_an_integer(bench, monkeypatch):
+    """ A discard response without a count is malformed. """
+    hand = bench.hand()
+
+    def _answer(_seconds):
+        refs = bench.refs()
+        request_id = next(iter(refs)).rpartition("/")[2]
+        commit = hand.commit_tree(
+            hand.make_tree({}),
+            gitproto.encode_response(request_id, gitproto.STATUS_COMPLETED,
+                                     []))
+        bench.push(commit, gitproto.response_ref(request_id))
+
+    monkeypatch.setattr(gitclient.time, "sleep", _answer)
+    with gitclient.repository() as repo:
+        with pytest.raises(gitproto.ProtocolError, match="discarded"):
+            gitclient.Client(repo, bench.remote, "tester", 10.0, 0.0).discard()
+
+
+def test_answer_of_a_worker_ends_the_wait(bench, capsys):
+    """
+    The answer of a running request is followed by the next poll at once, so
+    a request which arrived during the run starts without the poll interval.
+    """
+    _submit_to(bench, capsys, "t/a", "a.exe")
+    bridge = cligitbridge.Bridge(
+        _arguments(bench, once=False, poll_interval=3600.0))
+    watchdog = threading.Timer(10.0, lambda: setattr(bridge, "stop", True))
+    run_image = _Stub.request_run_image
+
+    def _run(stub, request, timeout=None, metadata=()):
+        if request.path.endswith("a.exe"):
+            _submit_to(bench, capsys, "t/a", "b.exe")
+        else:
+            bridge.stop = True
+        return run_image(stub, request, timeout, metadata)
+
+    _Stub.request_run_image = _run
+    watchdog.start()
+    try:
+        bridge.run()
+    finally:
+        watchdog.cancel()
+        _Stub.request_run_image = run_image
+    assert [os.path.basename(request.path)
+            for request in _Stub.requests] == ["a.exe", "b.exe"]

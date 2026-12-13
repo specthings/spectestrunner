@@ -120,6 +120,11 @@ class Client:
                                                    max_records)
         return self._push_request(self.repo.make_tree({}), message)
 
+    def submit_discard(self, running: bool = False) -> str:
+        """ Push a discard request and return its identifier. """
+        message = gitproto.encode_discard_request(self.submitter, running)
+        return self._push_request(self.repo.make_tree({}), message)
+
     def wait_for_response(self, request_id: str) -> Optional[str]:
         """
         Return the response commit identifier, or None on timeout.  Raise a
@@ -224,6 +229,21 @@ class Client:
         errors are the ones of run_steps().
         """
         return self._complete(request_id)["results"]
+
+    def discard(self, running: bool = False) -> int:
+        """
+        Discard the requests queued before this one through the remote and
+        return their number.  If running is true, this includes the running
+        requests.
+
+        The errors are the ones of run_steps().
+        """
+        payload = self._complete(self.submit_discard(running))
+        discarded = payload.get("discarded")
+        if not isinstance(discarded, int):
+            raise gitproto.ProtocolError(
+                "the response has no 'discarded' integer")
+        return discarded
 
     def describe_target(self, target: str) -> str:
         """
